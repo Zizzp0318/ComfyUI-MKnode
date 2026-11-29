@@ -10,6 +10,9 @@
   做「可选开关式 LoRA」时很别扭。
 - 默认选中 "无"（combo 的第一项即默认值），这样新拉出来的节点不会因为
   找不到默认 LoRA 直接报错；确认要加 LoRA 时在下拉里选文件即可。
+- 新增 **「启用」开关**（在「模型强度」下方）：关掉后这一级直接旁路，
+  模型原样输出，LoRA 文件与强度都保留。多个 LoRA 串联时可以单独关掉其中一个，
+  不用把下拉改回「无」再改回来（那样会丢掉选好的文件）。
 - 分类 ``model/loaders`` → ``MK节点``，与包内其余节点统一
 - 补充 ``DESCRIPTION`` / ``SEARCH_ALIASES`` / ``OUTPUT_TOOLTIPS`` /
   各输入的 ``tooltip``，便于搜索与提示
@@ -34,7 +37,7 @@ class MKLoraLoaderModelOnly:
 
     DESCRIPTION = (
         "给扩散模型加载 LoRA，只影响模型、不碰 CLIP。"
-        "「LoRA」选「无」时不加载任何 LoRA，把输入模型原样输出，可用来做可选开关。"
+        "「LoRA」选「无」时不加载任何 LoRA；「启用」关掉时同样旁路，但会保留已选的文件和强度。"
     )
     SEARCH_ALIASES = [
         "lora", "load lora", "apply lora", "lora loader", "lora model",
@@ -70,11 +73,25 @@ class MKLoraLoaderModelOnly:
                         "tooltip": "LoRA 对模型的影响强度，可以为负数；为 0 时同样等于不加载。",
                     },
                 ),
+                "enabled": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "label_on": "开",
+                        "label_off": "关",
+                        "tooltip": "关掉后这一级直接旁路：模型原样输出，LoRA 文件与强度都保留。"
+                                   "多个 LoRA 串联时可以单独关掉其中一个。",
+                    },
+                ),
             }
         }
 
-    def load_lora_model_only(self, model, lora_name, strength_model):
-        """加载 LoRA 并返回新模型；选「无」或强度为 0 时原样返回输入模型。"""
+    def load_lora_model_only(self, model, lora_name, strength_model, enabled=True):
+        """加载 LoRA 并返回新模型；未启用、选「无」或强度为 0 时原样返回输入模型。"""
+        # 这一级被关掉：整级旁路，文件与强度保留在节点上
+        if not enabled:
+            return (model,)
+
         # 新增分支：不加载
         if not lora_name or lora_name == NONE_OPTION:
             return (model,)
