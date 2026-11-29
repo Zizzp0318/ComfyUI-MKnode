@@ -624,6 +624,73 @@ function enableWheelZoomPassthrough(el) {
     }, { passive: false });
 }
 
+// ── 中键按住拖动平移画布 ─────────────────────────────────────────────
+// 与滚轮同一个原因：DOM 图层盖在 canvas 上，画布收不到 pointerdown，
+// 中键拖动就平移不了。这里把 down / move / up 依次喂给画布，走的是它自己的处理函数，
+// 因此缩放、边界、光标等行为与在空白画布上拖动完全一致。
+//
+// Nodes 2.0 的节点本身就是 DOM，平移由图视图在容器层处理；再转一次会变成双倍，
+// 所以命中 Vue 节点（.lg-node）或设置里开着 VueNodes 时直接不插手。
+function enableMiddleDragPan(el) {
+    if (!el || el.__mkMiddlePan) return;
+    el.__mkMiddlePan = true;
+
+    const isVueNode = () => {
+        try { if (el.closest && el.closest(".lg-node")) return true; } catch (_) { /* ignore */ }
+        try {
+            const v = app?.ui?.settings?.getSettingValue?.("Comfy.VueNodes.Enabled");
+            return v === true || v === "true";
+        } catch (_) {
+            return false;
+        }
+    };
+
+    const send = (name, ev) => {
+        const canvas = app && app.canvas;
+        if (!canvas || typeof canvas[name] !== "function") return;
+        try { canvas[name](ev); } catch (_) { /* 画布不可用时静默 */ }
+    };
+
+    let dragging = false;
+
+    function stop(ev) {
+        if (!dragging) return;
+        dragging = false;
+        window.removeEventListener("pointermove", onMove, true);
+        window.removeEventListener("pointerup", stop, true);
+        window.removeEventListener("pointercancel", stop, true);
+        send("processMouseUp", ev);
+    }
+
+    function onMove(ev) {
+        if (!dragging) return;
+        // 中键已经松开（某些环境 pointerup 会丢）
+        if ((ev.buttons & 4) === 0) { stop(ev); return; }
+        ev.preventDefault();
+        send("processMouseMove", ev);
+    }
+
+    el.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 1 || dragging) return;
+        if (isVueNode()) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        dragging = true;
+        send("processMouseDown", ev);
+        window.addEventListener("pointermove", onMove, true);
+        window.addEventListener("pointerup", stop, true);
+        window.addEventListener("pointercancel", stop, true);
+    }, true);
+
+    // 顺手拦掉浏览器自己的中键行为（Windows 的自动滚动圈、Linux 的中键粘贴）
+    el.addEventListener("mousedown", (ev) => {
+        if (ev.button === 1 && !isVueNode()) ev.preventDefault();
+    }, true);
+    el.addEventListener("auxclick", (ev) => {
+        if (ev.button === 1 && !isVueNode()) ev.preventDefault();
+    }, true);
+}
+
 // ── 字段定义 ───────────────────────────────────────────────
 
 const VIDEO_FIELDS = [
@@ -2410,6 +2477,7 @@ function setupMediaLoader(node) {
 
     const container = buildPanel(node);
     enableWheelZoomPassthrough(container);
+    enableMiddleDragPan(container);
     const dom = node.addDOMWidget?.(DOM_WIDGET_NAME, "MK_H3_MEDIA", container, {
         serialize: false,
         hideOnZoom: false,
