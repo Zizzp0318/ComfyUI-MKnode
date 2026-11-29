@@ -25,17 +25,25 @@ const MIN_PANEL_HEIGHT = 200;
 const MIN_NODE_SIZE = [320, 320];
 const DEFAULT_NODE_SIZE = [360, 560];
 
-// 候选图 ≤ 该数量时按原比例自适应铺排；超过则回到小方格 + 滚动
-const MAX_FIT_COUNT = 4;
+// 候选图 ≤ 该数量时优先「按原比例铺排」：卡片铺满整个预览区，节点越大卡片越大
+// （12 张时 2048 种分行组合、单次约 1.3ms，拖拽缩放时也够快）
+const MAX_FIT_COUNT = 12;
 const CARD_GAP = 6;
+// 卡片最小可读边长：铺排结果低于它（图太多 / 面板太小）就退回等比方格 + 滚动，
+// 但方格边长同样由面板尺寸反推，所以放大节点依旧会变大
+const MIN_CARD_SIZE = 44;
+// 铺排方案轻微超高（整体缩小到 ≥ 该比例）时仍视为可用：
+// 缩 6% 肉眼几乎无感，却能避免「差 2px 就换成一版更空的排布」
+const MILD_OVERFLOW_SCALE = 0.94;
 
 // 预览排布版本号，显示在状态栏里：改了前端后用它确认浏览器加载的是新脚本
-const LAYOUT_VERSION = "fit-v2";
+const LAYOUT_VERSION = "fit-v3";
 
 const MODE_ALWAYS_PAUSE = "always_pause";
 const MODE_PASSTHROUGH = "passthrough";
 
 const CSS = `
+/* ===== 设计变量（深 / 浅两套，由 installTheme 写到 :root） ===== */
 .mk-isel-wrap {
     box-sizing: border-box;
     width: 100%;
@@ -44,33 +52,75 @@ const CSS = `
     min-height: 200px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    padding: 8px;
-    background: #1b1b1d;
-    border: 1px solid #333;
-    border-radius: 6px;
-    font: 12px/1.4 Arial, sans-serif;
-    color: #ddd;
+    gap: 8px;
+    padding: 10px;
+    background: var(--mk-isel-panel);
+    border: 1px solid var(--mk-isel-line);
+    border-radius: 9px;
+    font: 12px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    color: var(--mk-isel-text);
     overflow: hidden;
+    transition: border-color .2s;
+    -webkit-font-smoothing: antialiased;
 }
-.mk-isel-wrap[data-executing="1"] { border-color: #3fbf4a; }
+/* 等待用户选择：边框点亮（不再整块染绿） */
+.mk-isel-wrap[data-executing="1"] { border-color: var(--mk-isel-accent-line); }
+.mk-isel-wrap * { box-sizing: border-box; }
+.mk-isel-wrap button { font-family: inherit; }
+
+/* ===== 顶部状态栏 ===== */
 .mk-isel-head {
     flex: none;
     display: flex;
     align-items: center;
-    gap: 8px;
-    min-height: 18px;
+    gap: 6px;
+    min-height: 20px;
 }
-.mk-isel-status { font-weight: 600; color: #9aa0a6; }
-.mk-isel-ver {
-    padding: 0 5px;
-    border-radius: 8px;
-    background: #2a2d31;
-    color: #6f757c;
-    font: 10px/15px Arial, sans-serif;
+.mk-isel-chip {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: 20px;
+    padding: 0 8px;
+    border-radius: 6px;
+    font-size: 10px;
+    letter-spacing: .2px;
+    border: 1px solid var(--mk-isel-line);
+    background: var(--mk-isel-panel-2);
+    color: var(--mk-isel-dim);
+    transition: color .15s, background .15s, border-color .15s;
 }
-.mk-isel-wrap[data-executing="1"] .mk-isel-status { color: #4CAF50; }
-.mk-isel-count { margin-left: auto; color: #e7b94f; font-variant-numeric: tabular-nums; }
+.mk-isel-chip > i {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: currentColor;
+    flex: 0 0 auto;
+}
+.mk-isel-chip b { font-weight: 600; font-variant-numeric: tabular-nums; }
+/* 等待选择：蓝色 + 小圆点呼吸 */
+.mk-isel-chip.is-run {
+    color: var(--mk-isel-blue);
+    background: var(--mk-isel-blue-soft);
+    border-color: var(--mk-isel-blue-line);
+}
+.mk-isel-chip.is-run > i { animation: mkIselPulse 1.8s ease-out infinite; }
+@keyframes mkIselPulse {
+    0% { box-shadow: 0 0 0 0 var(--mk-isel-pulse); }
+    70% { box-shadow: 0 0 0 6px var(--mk-isel-pulse-0); }
+    100% { box-shadow: 0 0 0 0 var(--mk-isel-pulse-0); }
+}
+/* 自动通过：绿色 */
+.mk-isel-chip.is-auto {
+    color: var(--mk-isel-ok);
+    background: var(--mk-isel-ok-soft);
+    border-color: var(--mk-isel-ok-line);
+}
+.mk-isel-count { margin-left: auto; font-variant-numeric: tabular-nums; }
+.mk-isel-count b { color: var(--mk-isel-blue); }
+.mk-isel-count.is-zero b { color: var(--mk-isel-dim); }
+
+/* ===== 缩略图网格 ===== */
 .mk-isel-grid {
     box-sizing: border-box;
     /* flex-basis 用 0（而不是 auto）：网格尺寸不再由图片内容撑开，
@@ -84,9 +134,11 @@ const CSS = `
     overflow: auto;
     padding-right: 2px;
 }
-/* 候选图 ≤ 4 张：切到「按图片原始比例排布」模式。
-   卡片宽高与位置全部由 JS 依 naturalWidth/naturalHeight 算好后写成 px，
-   所以横图得到横卡、竖图得到竖卡，既不裁切也不会反过来撑大节点。 */
+/* 细滚动条：深色系统滚动条在面板里太扎眼 */
+.mk-isel-grid::-webkit-scrollbar { width: 6px; }
+.mk-isel-grid::-webkit-scrollbar-thumb { background: var(--mk-isel-line-2); border-radius: 3px; }
+.mk-isel-grid::-webkit-scrollbar-track { background: transparent; }
+/* 候选图 ≤ MAX_FIT_COUNT 张：按图片原始比例排布（卡片宽高/位置由 JS 算好后写 px） */
 .mk-isel-grid.is-fit {
     display: block;
     position: relative;
@@ -100,18 +152,23 @@ const CSS = `
     min-width: 0;
     min-height: 0;
 }
+
 .mk-isel-card {
     box-sizing: border-box;
     position: relative;
     aspect-ratio: 1 / 1;
-    border: 2px solid #3a3a3a;
-    border-radius: 5px;
+    border: 1px solid var(--mk-isel-line);
+    border-radius: 8px;
     overflow: hidden;
-    background: #111;
+    background: var(--mk-isel-deep);
     cursor: pointer;
-    transition: border-color .12s ease, box-shadow .12s ease;
+    transition: border-color .14s ease, box-shadow .14s ease, transform .14s ease;
 }
-.mk-isel-card:hover { border-color: #6b7077; }
+.mk-isel-card:hover {
+    border-color: var(--mk-isel-line-2);
+    box-shadow: var(--mk-isel-shadow);
+    transform: translateY(-1px);
+}
 .mk-isel-card img {
     /* 绝对定位：图片自身尺寸完全不参与布局计算，节点高度只由用户拖拽决定 */
     position: absolute;
@@ -122,60 +179,296 @@ const CSS = `
     display: block;
     pointer-events: none;
 }
-.mk-isel-card.is-selected { border-color: #4CAF50; box-shadow: 0 0 0 1px #4CAF50 inset; }
+/* 选中：蓝环 + 对勾 + 轻蒙版（蓝=选择，绿留给"通过/成功"） */
+.mk-isel-card.is-selected {
+    border-color: var(--mk-isel-blue);
+    box-shadow: inset 0 0 0 1px var(--mk-isel-blue);
+}
 .mk-isel-card.is-selected::after {
     content: "";
     position: absolute;
     inset: 0;
-    background: rgba(76, 175, 80, .14);
+    background: var(--mk-isel-sel-tint);
     pointer-events: none;
 }
-.mk-isel-card.is-broken { opacity: .35; }
 .mk-isel-badge {
     position: absolute;
-    left: 3px;
-    top: 3px;
-    min-width: 15px;
-    padding: 0 3px;
-    border-radius: 3px;
-    background: rgba(0, 0, 0, .72);
+    left: 5px;
+    top: 5px;
+    z-index: 3;
+    min-width: 18px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: .3px;
+    color: rgba(255, 255, 255, .9);
+    background: var(--mk-isel-glass);
+    border: 1px solid var(--mk-isel-glass-line);
+    backdrop-filter: blur(6px);
+    pointer-events: none;
+    font-variant-numeric: tabular-nums;
+}
+.mk-isel-card.is-selected .mk-isel-badge {
+    background: var(--mk-isel-blue);
+    border-color: rgba(255, 255, 255, .4);
     color: #fff;
-    font: 11px/15px Arial, sans-serif;
-    text-align: center;
+}
+.mk-isel-chk {
+    position: absolute;
+    right: 5px;
+    top: 5px;
+    z-index: 3;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    display: none;
+    place-items: center;
+    background: var(--mk-isel-blue);
+    color: #fff;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, .45);
     pointer-events: none;
 }
-.mk-isel-card.is-selected .mk-isel-badge { background: #4CAF50; }
+.mk-isel-chk svg { width: 9px; height: 9px; display: block; }
+.mk-isel-card.is-selected .mk-isel-chk { display: grid; }
+/* 预览失败：斜纹 + 文案，比单纯变淡更清楚 */
+.mk-isel-card.is-broken img { display: none; }
+.mk-isel-card.is-broken::before {
+    content: "无法预览";
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    font-size: 9px;
+    letter-spacing: .2px;
+    color: var(--mk-isel-danger);
+    background: repeating-linear-gradient(135deg, var(--mk-isel-danger-soft) 0 6px, transparent 6px 12px);
+}
+
+/* ===== 空状态 ===== */
+.mk-isel-grid.is-empty { display: flex; align-items: stretch; }
 .mk-isel-empty {
+    flex: 1 1 auto;
     grid-column: 1 / -1;
-    padding: 28px 12px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 18px;
+    border-radius: 8px;
+    border: 1px dashed var(--mk-isel-line-2);
+    background: radial-gradient(circle at 50% 42%, var(--mk-isel-blue-soft), transparent 70%);
     text-align: center;
-    color: #7d848c;
-    line-height: 1.7;
 }
-.mk-isel-actions { flex: none; display: flex; gap: 6px; }
-.mk-isel-actions button {
-    flex: 1;
-    padding: 6px 8px;
-    border: 1px solid #4a4d52;
-    border-radius: 4px;
-    background: #343b49;
-    color: #eee;
-    font: 12px Arial, sans-serif;
+.mk-isel-empty svg { width: 24px; height: 24px; color: var(--mk-isel-dim-2); flex: 0 0 auto; }
+.mk-isel-empty .t { font-size: 11.5px; color: var(--mk-isel-text-2); letter-spacing: .2px; }
+.mk-isel-empty .s { font-size: 10px; color: var(--mk-isel-dim); line-height: 1.6; max-width: 240px; }
+
+/* ===== 底部操作 ===== */
+/* 两个按钮各占一半：用 grid 1fr 1fr，跟文字长度无关 */
+.mk-isel-actions {
+    flex: none;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+}
+.mk-isel-btn {
+    box-sizing: border-box;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 8px;
     cursor: pointer;
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: .2px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid transparent;
+    transition: background .14s, border-color .14s, color .14s, transform .06s;
 }
-.mk-isel-actions button:hover:not(:disabled) { background: #3f4757; }
-.mk-isel-actions button:disabled { opacity: .45; cursor: default; }
-.mk-isel-actions button[data-act="confirm"] { background: #2f6b46; border-color: #2f6b46; }
-.mk-isel-actions button[data-act="confirm"]:hover:not(:disabled) { background: #3a8053; }
-.mk-isel-actions button[data-act="cancel"]:hover:not(:disabled) { background: #5a3434; }
+.mk-isel-btn:active:not(:disabled) { transform: translateY(1px); }
+/* 主操作：纯色实心（不用渐变 + 大投影，那种"塑料感"和整体扁平风格不搭） */
+.mk-isel-btn.is-primary {
+    background: var(--mk-isel-btn);
+    border-color: var(--mk-isel-btn);
+    color: #fff;
+}
+.mk-isel-btn.is-primary:hover:not(:disabled) {
+    background: var(--mk-isel-btn-hover);
+    border-color: var(--mk-isel-btn-hover);
+}
+/* 次要操作：也是实心，只是用中性底色 —— 比"只有一圈描边"更完整 */
+.mk-isel-btn.is-ghost {
+    background: var(--mk-isel-panel-2);
+    border-color: var(--mk-isel-line-2);
+    color: var(--mk-isel-text-2);
+}
+.mk-isel-btn.is-ghost:hover:not(:disabled) {
+    background: var(--mk-isel-raise);
+    border-color: var(--mk-isel-line-2);
+    color: var(--mk-isel-text);
+}
+.mk-isel-btn:disabled { cursor: default; }
+.mk-isel-btn.is-primary:disabled {
+    background: var(--mk-isel-raise);
+    border-color: var(--mk-isel-line);
+    color: var(--mk-isel-dim);
+}
+.mk-isel-btn.is-ghost:disabled {
+    background: transparent;
+    border-color: var(--mk-isel-line);
+    color: var(--mk-isel-dim);
+    opacity: .7;
+}
 `;
 
+// ── 配色：与「多媒体素材加载 / 图像对比」同一套设计语言 ──────────────────────
+// 变量写到 :root，切主题时由 MutationObserver 重算；只在本包用 --mk-isel-* 前缀，
+// 不会和别的插件互相覆盖。
+const PALETTE = {
+    // 变量名: [深色主题值, 浅色主题值]
+    "--mk-isel-panel": ["#15171c", "#fafbfd"],
+    "--mk-isel-panel-2": ["#1b1e25", "#f2f4f8"],
+    "--mk-isel-raise": ["#242833", "#e9edf4"],
+    "--mk-isel-deep": ["#0b0c10", "#eceff4"],
+    "--mk-isel-line": ["rgba(255,255,255,.075)", "rgba(18,25,38,.09)"],
+    "--mk-isel-line-2": ["rgba(255,255,255,.14)", "rgba(18,25,38,.18)"],
+    "--mk-isel-text": ["#e9ebf1", "#1a1e26"],
+    "--mk-isel-text-2": ["#b6bcc9", "#3f4654"],
+    "--mk-isel-dim": ["#818a9b", "#5f6774"],
+    "--mk-isel-dim-2": ["#5d6574", "#6f7887"],
+    "--mk-isel-blue": ["#5b9dff", "#2f7ddb"],
+    "--mk-isel-blue-soft": ["rgba(91,157,255,.14)", "rgba(47,125,219,.11)"],
+    "--mk-isel-blue-line": ["rgba(91,157,255,.32)", "rgba(47,125,219,.28)"],
+    "--mk-isel-accent-line": ["rgba(91,157,255,.45)", "rgba(47,125,219,.4)"],
+    "--mk-isel-ok": ["#43d17c", "#16a34a"],
+    "--mk-isel-ok-soft": ["rgba(67,209,124,.14)", "rgba(22,163,74,.11)"],
+    "--mk-isel-ok-line": ["rgba(67,209,124,.3)", "rgba(22,163,74,.28)"],
+    "--mk-isel-danger": ["#f0625c", "#d63a35"],
+    "--mk-isel-danger-soft": ["rgba(240,98,92,.07)", "rgba(214,58,53,.06)"],
+    "--mk-isel-sel-tint": ["rgba(91,157,255,.12)", "rgba(47,125,219,.10)"],
+    "--mk-isel-btn": ["#3272d9", "#2f6fd0"],
+    "--mk-isel-btn-hover": ["#3d80ea", "#3a7ee0"],
+    "--mk-isel-shadow": ["0 6px 18px rgba(0,0,0,.35)", "0 6px 16px rgba(30,41,66,.12)"],
+    "--mk-isel-glass": ["rgba(10,12,16,.66)", "rgba(10,14,20,.62)"],
+    "--mk-isel-glass-line": ["rgba(255,255,255,.16)", "rgba(255,255,255,.2)"],
+    "--mk-isel-pulse": ["rgba(91,157,255,.45)", "rgba(47,125,219,.4)"],
+    "--mk-isel-pulse-0": ["rgba(91,157,255,0)", "rgba(47,125,219,0)"],
+};
+
+function prefersLightTheme() {
+    const html = document.documentElement;
+    const body = document.body;
+    if (html?.classList?.contains("light-theme")) return true;
+    if (html?.classList?.contains("dark-theme")) return false;
+    if (body?.classList?.contains("light-theme")) return true;
+    if (body?.classList?.contains("dark-theme")) return false;
+    try {
+        const palette = app?.ui?.settings?.getSettingValue?.("Comfy.ColorPalette");
+        if (palette === "light") return true;
+        if (palette === "dark") return false;
+    } catch (_) { /* ignore */ }
+    return false;
+}
+
+function applyTheme() {
+    const light = prefersLightTheme();
+    for (const [name, [dark, bright]] of Object.entries(PALETTE)) {
+        document.documentElement.style.setProperty(name, light ? bright : dark);
+    }
+}
+
+let themeObserver = null;
+function installTheme() {
+    applyTheme();
+    if (themeObserver) return;
+    themeObserver = new MutationObserver(applyTheme);
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] });
+    if (document.body) {
+        themeObserver.observe(document.body, { attributes: true, attributeFilter: ["class"] });
+    }
+}
+
+const CHK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4.5 4.5L19 7"/></svg>';
+const EMPTY_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="M21 16l-4.5-4.5L8 20"/></svg>';
+
+
 function injectStyle() {
+    installTheme();
     if (document.getElementById(STYLE_ID)) return;
     const el = document.createElement("style");
     el.id = STYLE_ID;
     el.textContent = CSS;
     document.head.appendChild(el);
+}
+
+// ── 旧界面的滚轮缩放转发 ─────────────────────────────────────────────
+// 背景：LiteGraph 只把 wheel 监听绑在 <canvas> 上（processMouseWheel），而本节点的界面
+// 是盖在 canvas 上方的 DOM 层，滚轮事件冒泡路径里没有 canvas → 旧界面在面板上滚轮没反应。
+//
+// 判断"该不该由我们转发"只靠一个办法：**先看有没有别人处理**。
+//   - 事件派发完后（同一个任务结束）比对画布视图的 scale / offset，变了说明框架已经处理
+//     （Nodes 2.0 的节点是 Vue 渲染、交互层在图视图容器上，滚轮本来就正常），我们就再也不插手；
+//   - 没变说明没人管（旧界面），此后由我们调 canvas.processMouseWheel，效果与在空白画布上滚动一致。
+//   注意不能再用 `[data-testid="dom-widgets"]` 判断模式：那是图视图的 DOM widget 图层，
+//   新旧界面都会用它，按它判断会导致旧界面被误判成 2.0。
+//
+// 另外：面板内部有可滚动区域（缩略图网格等）时，滚轮必须留给它自己滚。
+function enableWheelZoomPassthrough(el) {
+    if (!el || el.__mkWheelZoom) return;
+    el.__mkWheelZoom = true;
+
+    let mode = null;      // null=未探测 / "ours"=由我们转发 / "framework"=框架自己处理
+    let probing = false;
+    let pending = null;   // 探测期间最后那个滚轮事件（决定后补发一次）
+
+    const forward = (event) => {
+        const canvas = app?.canvas;
+        if (!canvas || typeof canvas.processMouseWheel !== "function") return;
+        try {
+            event.preventDefault();
+            canvas.processMouseWheel(event);
+        } catch (_) { /* 画布不可用时静默 */ }
+    };
+
+    el.addEventListener("wheel", (event) => {
+        // 可滚动区域优先：从事件目标往上走到面板根，有能滚的就让路
+        for (let node = event.target; node && node !== el; node = node.parentElement) {
+            if (node.scrollHeight > node.clientHeight + 1) return;
+        }
+
+        if (mode === "framework") return;
+        if (mode === "ours") { forward(event); return; }
+
+        // 首次（或换了渲染层之后）探测：等这次事件派发完再看画布有没有动
+        if (probing) { pending = event; return; }
+        const canvas = app?.canvas;
+        const ds = canvas?.ds;
+        if (!ds) return;
+
+        probing = true;
+        pending = event;
+        const s0 = ds.scale;
+        const o0 = [ds.offset?.[0] || 0, ds.offset?.[1] || 0];
+
+        setTimeout(() => {
+            probing = false;
+            const ev = pending;
+            pending = null;
+            const moved =
+                Math.abs(ds.scale - s0) > 1e-6 ||
+                Math.abs((ds.offset?.[0] || 0) - o0[0]) > 0.01 ||
+                Math.abs((ds.offset?.[1] || 0) - o0[1]) > 0.01;
+            mode = moved ? "framework" : "ours";
+            if (mode === "ours" && ev) forward(ev);
+        }, 50);
+    }, { passive: false });
 }
 
 function assetUrl(item) {
@@ -244,8 +537,13 @@ function evaluateRows(items, parts, width, height, gap) {
     const gapTotal = gap * (rows.length - 1);
     const rawHeight = rows.reduce((sum, row) => sum + row.h, 0) + gapTotal;
 
-    if (rawHeight > height + 0.5 && rawHeight - gapTotal > 0) {
-        const scale = Math.max(0.01, (height - gapTotal) / (rawHeight - gapTotal));
+    // 需要靠整体缩小才装得下的方案会横向留白（行变窄后居中），
+    // 记下 overflow 与缩放比：轻微超高的方案（缩 ≤ 6%）视觉上几乎无感，
+    // 反而常常能把面板填得更满，所以允许它和「原尺寸装得下」的方案一起比。
+    const overflow = rawHeight > height + 0.5;
+    let scale = 1;
+    if (overflow && rawHeight - gapTotal > 0) {
+        scale = Math.max(0.01, (height - gapTotal) / (rawHeight - gapTotal));
         rows.forEach((row) => {
             row.h *= scale;
         });
@@ -261,7 +559,7 @@ function evaluateRows(items, parts, width, height, gap) {
     const counts = rows.map((row) => row.slice.length);
     const imbalance = Math.max(...counts) - Math.min(...counts);
 
-    return { rows, area, score: area / (1 + 0.12 * imbalance * imbalance) };
+    return { rows, area, score: area / (1 + 0.12 * imbalance * imbalance), overflow, scale };
 }
 
 /** 返回 { rows: [{ slice, h, x, y }] } 或 null */
@@ -269,11 +567,21 @@ function computeFitLayout(items, width, height, gap) {
     if (!items.length || width < 40 || height < 40) return null;
 
     let best = null;
+    let bestOverflow = null;
     enumerateRows(items.length).forEach((parts) => {
         const candidate = evaluateRows(items, parts, width, height, gap);
-        if (!best || candidate.score > best.score) best = candidate;
+        // 轻微溢出（缩 ≤ 6%）视为可用，和原尺寸装得下的方案一起按面积竞争
+        if (!candidate.overflow || candidate.scale >= MILD_OVERFLOW_SCALE) {
+            if (!best || candidate.score > best.score) best = candidate;
+        } else if (!bestOverflow || candidate.score > bestOverflow.score) {
+            bestOverflow = candidate;
+        }
     });
-    if (!best) return null;
+
+    // 能原尺寸装下就用它；实在装不下才退回「整体缩小」的方案
+    const chosen = best || bestOverflow;
+    if (!chosen) return null;
+    best = chosen;
 
     const totalHeight =
         best.rows.reduce((sum, row) => sum + row.h, 0) + gap * (best.rows.length - 1);
@@ -293,6 +601,47 @@ function computeFitLayout(items, width, height, gap) {
     });
 
     return best.rows;
+}
+
+/**
+ * 方格模式的卡片尺寸。
+ * 旧实现用 CSS 的 repeat(auto-fill, minmax(84px, 1fr))：列数随宽度增加，
+ * 卡片永远停在 84~100px，而且完全无视高度 —— 于是「把节点拉大」毫无反应。
+ * 这里改为枚举列数，取「n 张等比卡片铺满 W×H 时卡片最大」的那种，
+ * 再把边长夹到不小于 MIN_CARD_SIZE（真装不下才滚动）。
+ * @param {number} count 图片数量
+ * @param {number} width 预览区宽（px）
+ * @param {number} height 预览区高（px）
+ * @param {number} gap 卡片间距
+ * @param {number} ar 卡片宽高比（取所有候选图的平均值）
+ */
+function computeGridPlan(count, width, height, gap, ar) {
+    const ratio = ar > 0 ? ar : 1;
+    let best = null;
+
+    const maxCols = Math.min(count, 12);
+    for (let cols = 1; cols <= maxCols; cols += 1) {
+        const rows = Math.ceil(count / cols);
+        const cellW = (width - gap * (cols - 1)) / cols;
+        const cellH = (height - gap * (rows - 1)) / rows;
+        if (cellW < 1 || cellH < 1) continue;
+
+        // 卡片保持 ratio，缩进格子里
+        const cardWidth = Math.min(cellW, cellH * ratio);
+        if (!best || cardWidth > best.cardWidth + 0.5) {
+            best = { cols, rows, cardWidth };
+        }
+    }
+
+    if (!best) return { cardWidth: Math.min(MIN_CARD_SIZE, Math.floor(width)), ar: ratio };
+    return {
+        // 下限保证可读，上限不超过面板宽度（否则会横向滚动条抖动）
+        cardWidth: Math.min(
+            Math.max(MIN_CARD_SIZE, Math.floor(best.cardWidth)),
+            Math.max(MIN_CARD_SIZE, Math.floor(width))
+        ),
+        ar: ratio,
+    };
 }
 
 app.registerExtension({
@@ -357,19 +706,17 @@ app.registerExtension({
             head.className = "mk-isel-head";
 
             const status = document.createElement("span");
-            status.className = "mk-isel-status";
-            status.textContent = "等待选择";
+            status.className = "mk-isel-chip is-run";
+            status.title = `预览排布版本：${LAYOUT_VERSION}（用于确认前端脚本已是最新）`;
+            const statusTxt = document.createElement("span");
+            statusTxt.textContent = "等待选择";
+            status.appendChild(document.createElement("i"));
+            status.appendChild(statusTxt);
 
             const count = document.createElement("span");
-            count.className = "mk-isel-count";
-
-            const version = document.createElement("span");
-            version.className = "mk-isel-ver";
-            version.textContent = LAYOUT_VERSION;
-            version.title = "预览排布版本（用于确认前端脚本已是最新）";
+            count.className = "mk-isel-chip mk-isel-count";
 
             head.appendChild(status);
-            head.appendChild(version);
             head.appendChild(count);
 
             const grid = document.createElement("div");
@@ -380,6 +727,7 @@ app.registerExtension({
 
             const confirmBtn = document.createElement("button");
             confirmBtn.type = "button";
+            confirmBtn.className = "mk-isel-btn is-primary";
             confirmBtn.dataset.act = "confirm";
             confirmBtn.textContent = "确认选择";
             confirmBtn.disabled = true;
@@ -390,6 +738,7 @@ app.registerExtension({
 
             const cancelBtn = document.createElement("button");
             cancelBtn.type = "button";
+            cancelBtn.className = "mk-isel-btn is-ghost";
             cancelBtn.dataset.act = "cancel";
             cancelBtn.textContent = "取消";
             cancelBtn.disabled = true;
@@ -405,9 +754,12 @@ app.registerExtension({
             wrap.appendChild(grid);
             wrap.appendChild(actions);
 
+            enableWheelZoomPassthrough(wrap);
+
             this._wrapEl = wrap;
             this._gridEl = grid;
             this._statusEl = status;
+            this._statusTxt = statusTxt;
             this._countEl = count;
             this._confirmBtn = confirmBtn;
             this._cancelBtn = cancelBtn;
@@ -490,16 +842,26 @@ app.registerExtension({
 
             const data = Array.isArray(this.imageData) ? this.imageData : [];
 
-            // 1～4 张：按图片原始比例自适应铺排；5 张以上：小方格 + 滚动
-            const fitMode = data.length >= 1 && data.length <= MAX_FIT_COUNT;
-            grid.classList.toggle("is-fit", fitMode);
+            // 用哪种排布（按比例铺满 / 等比方格 + 滚动）由 layoutCards 按当前面板尺寸决定，
+            // 这里只清空上一次的内联样式，避免旧布局残留
+            grid.classList.remove("is-fit");
+            grid.classList.remove("is-empty");
             grid.style.gridTemplateColumns = "";
             grid.style.gridTemplateRows = "";
 
             if (!data.length) {
+                grid.classList.add("is-empty");
                 const empty = document.createElement("div");
                 empty.className = "mk-isel-empty";
-                empty.textContent = "执行到本节点时，候选图像会显示在这里。";
+                empty.insertAdjacentHTML("beforeend", EMPTY_SVG);
+                const title = document.createElement("div");
+                title.className = "t";
+                title.textContent = "还没有候选图像";
+                const sub = document.createElement("div");
+                sub.className = "s";
+                sub.textContent = "执行到本节点时，候选图会铺在这里，点选后确认";
+                empty.appendChild(title);
+                empty.appendChild(sub);
                 grid.appendChild(empty);
                 return;
             }
@@ -523,10 +885,15 @@ app.registerExtension({
 
                 const badge = document.createElement("span");
                 badge.className = "mk-isel-badge";
-                badge.textContent = String(index + 1);
+                badge.textContent = String(index + 1).padStart(2, "0");
+
+                const chk = document.createElement("span");
+                chk.className = "mk-isel-chk";
+                chk.innerHTML = CHK_SVG;
 
                 card.appendChild(img);
                 card.appendChild(badge);
+                card.appendChild(chk);
                 card.addEventListener("click", (event) => {
                     event.stopPropagation();
                     event.preventDefault();
@@ -542,25 +909,18 @@ app.registerExtension({
             }
         };
 
-        // ── 按图片真实宽高比排布卡片 ──
-        // 位置与尺寸全部写成 px，卡片绝对定位，绝不参与网格尺寸计算，
-        // 因此不存在「图片把节点顶大」的回环。
+        // ── 按当前预览区尺寸排布卡片 ──
+        // 每次节点缩放 / 面板尺寸变化都会重跑：卡片尺寸永远由「面板宽×高」反推，
+        // 所以把节点拉大，预览图必然跟着变大（这是 fit-v2 缺失的部分）。
+        // 两种模式：
+        //   A. is-fit：≤ MAX_FIT_COUNT 张且卡片够大 —— 绝对定位，按图片比例铺满面板；
+        //   B. 方格：图太多 / 面板太小 —— CSS 网格 + 滚动，边长同样由面板反推。
         nodeType.prototype.layoutCards = function () {
             const grid = this._gridEl;
             if (!grid) return;
 
             const cards = Array.from(grid.querySelectorAll(".mk-isel-card"));
             if (!cards.length) return;
-
-            if (!grid.classList.contains("is-fit")) {
-                cards.forEach((card) => {
-                    card.style.left = "";
-                    card.style.top = "";
-                    card.style.width = "";
-                    card.style.height = "";
-                });
-                return;
-            }
 
             const width = grid.clientWidth;
             const height = grid.clientHeight;
@@ -574,8 +934,44 @@ app.registerExtension({
                 return { card, ar };
             });
 
-            const rows = computeFitLayout(items, width, height, CARD_GAP);
-            if (!rows) return;
+            // 先试「按比例铺满」；铺出来太碎（图多或面板小）就退回方格
+            let rows = null;
+            if (items.length <= MAX_FIT_COUNT) {
+                const candidate = computeFitLayout(items, width, height, CARD_GAP);
+                if (candidate) {
+                    const legible = candidate.every(
+                        (row) =>
+                            row.h >= MIN_CARD_SIZE &&
+                            row.slice.every((item) => item.w >= MIN_CARD_SIZE)
+                    );
+                    if (legible) rows = candidate;
+                }
+            }
+
+            if (!rows) {
+                // 方格模式：清掉绝对定位残留，边长按面板反推后交给 CSS 网格铺开
+                cards.forEach((card) => {
+                    card.style.left = "";
+                    card.style.top = "";
+                    card.style.width = "";
+                    card.style.height = "";
+                });
+                grid.classList.remove("is-fit");
+
+                const avgAr =
+                    items.reduce((sum, item) => sum + item.ar, 0) / Math.max(1, items.length);
+                const plan = computeGridPlan(items.length, width, height, CARD_GAP, avgAr);
+                grid.style.gridTemplateColumns = `repeat(auto-fill, minmax(${plan.cardWidth}px, 1fr))`;
+                cards.forEach((card) => {
+                    card.style.aspectRatio = String(plan.ar);
+                });
+                return;
+            }
+
+            grid.classList.add("is-fit");
+            cards.forEach((card) => {
+                card.style.aspectRatio = "";
+            });
 
             rows.forEach((row) => {
                 row.slice.forEach((item) => {
@@ -621,6 +1017,8 @@ app.registerExtension({
         };
 
         // ── 状态栏与按钮 ──
+        // 状态做成胶囊（等待=蓝 + 呼吸点 / 自动通过=绿 / 其它=中性），
+        // 计数单独一枚，确认按钮带上已选数量。
         nodeType.prototype.updateUI = function () {
             if (!this._statusEl) return;
 
@@ -630,20 +1028,35 @@ app.registerExtension({
             const totalCount = Array.isArray(this.imageData) ? this.imageData.length : 0;
             const confirmBtn = this._confirmBtn;
             const cancelBtn = this._cancelBtn;
+            const statusTxt = this._statusTxt || this._statusEl;
+
+            const setStatus = (text, tone) => {
+                this._statusEl.className = "mk-isel-chip" + (tone ? ` is-${tone}` : "");
+                statusTxt.textContent = text;
+            };
+            const setCount = (html, zero) => {
+                this._countEl.innerHTML = html;
+                this._countEl.classList.toggle("is-zero", Boolean(zero));
+                // 没内容时整枚隐藏，别留一个空胶囊
+                this._countEl.style.display = html ? "" : "none";
+            };
+            const setConfirm = (text, disabled) => {
+                confirmBtn.textContent = text;
+                confirmBtn.disabled = disabled;
+            };
 
             if (this.isCancelling) {
-                this._statusEl.textContent = "正在取消…";
-                this._countEl.textContent = "";
-                confirmBtn.textContent = "确认选择";
-                confirmBtn.disabled = true;
+                setStatus("正在取消…", "");
+                setCount("", true);
+                setConfirm("确认选择", true);
                 cancelBtn.textContent = "取消";
                 cancelBtn.disabled = true;
             } else if (this.isWaitingSelection) {
-                this._statusEl.textContent = "等待选择";
-                this._countEl.textContent = totalCount ? `${selectedCount} / ${totalCount}` : "";
-                confirmBtn.textContent =
-                    selectedCount > 1 ? `确认选择 (${selectedCount})` : "确认选择";
-                confirmBtn.disabled = selectedCount === 0;
+                setStatus("等待选择", "run");
+                setCount(totalCount ? `已选 <b>${selectedCount}</b> / ${totalCount}` : "",
+                         selectedCount === 0);
+                setConfirm(selectedCount > 0 ? `确认选择 · ${selectedCount}` : "确认选择",
+                           selectedCount === 0);
                 cancelBtn.textContent = "取消运行";
                 cancelBtn.disabled = false;
             } else {
@@ -651,10 +1064,9 @@ app.registerExtension({
                     { [MODE_ALWAYS_PAUSE]: "等待选择", [MODE_PASSTHROUGH]: "自动通过" }[
                         this.currentMode
                     ] || "未知模式";
-                this._statusEl.textContent = modeText;
-                this._countEl.textContent = totalCount ? `${totalCount} 张` : "";
-                confirmBtn.textContent = "确认选择";
-                confirmBtn.disabled = true;
+                setStatus(modeText, modeText === "自动通过" ? "auto" : "");
+                setCount(totalCount ? `候选 <b>${totalCount}</b> 张` : "", false);
+                setConfirm("确认选择", true);
                 cancelBtn.textContent = "取消";
                 cancelBtn.disabled = true;
             }
