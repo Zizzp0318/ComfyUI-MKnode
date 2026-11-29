@@ -141,6 +141,69 @@ function injectStyle() {
     document.head.appendChild(el);
 }
 
+// ── 旧界面的滚轮缩放转发 ─────────────────────────────────────────────
+// 背景：LiteGraph 只把 wheel 监听绑在 <canvas> 上（processMouseWheel），而本节点的界面
+// 是盖在 canvas 上方的 DOM 层，滚轮事件冒泡路径里没有 canvas → 旧界面在面板上滚轮没反应。
+//
+// 判断"该不该由我们转发"只靠一个办法：**先看有没有别人处理**。
+//   - 事件派发完后（同一个任务结束）比对画布视图的 scale / offset，变了说明框架已经处理
+//     （Nodes 2.0 的节点是 Vue 渲染、交互层在图视图容器上，滚轮本来就正常），我们就再也不插手；
+//   - 没变说明没人管（旧界面），此后由我们调 canvas.processMouseWheel，效果与在空白画布上滚动一致。
+//   注意不能再用 `[data-testid="dom-widgets"]` 判断模式：那是图视图的 DOM widget 图层，
+//   新旧界面都会用它，按它判断会导致旧界面被误判成 2.0。
+//
+// 另外：面板内部有可滚动区域（缩略图网格等）时，滚轮必须留给它自己滚。
+function enableWheelZoomPassthrough(el) {
+    if (!el || el.__mkWheelZoom) return;
+    el.__mkWheelZoom = true;
+
+    let mode = null;      // null=未探测 / "ours"=由我们转发 / "framework"=框架自己处理
+    let probing = false;
+    let pending = null;   // 探测期间最后那个滚轮事件（决定后补发一次）
+
+    const forward = (event) => {
+        const canvas = app?.canvas;
+        if (!canvas || typeof canvas.processMouseWheel !== "function") return;
+        try {
+            event.preventDefault();
+            canvas.processMouseWheel(event);
+        } catch (_) { /* 画布不可用时静默 */ }
+    };
+
+    el.addEventListener("wheel", (event) => {
+        // 可滚动区域优先：从事件目标往上走到面板根，有能滚的就让路
+        for (let node = event.target; node && node !== el; node = node.parentElement) {
+            if (node.scrollHeight > node.clientHeight + 1) return;
+        }
+
+        if (mode === "framework") return;
+        if (mode === "ours") { forward(event); return; }
+
+        // 首次（或换了渲染层之后）探测：等这次事件派发完再看画布有没有动
+        if (probing) { pending = event; return; }
+        const canvas = app?.canvas;
+        const ds = canvas?.ds;
+        if (!ds) return;
+
+        probing = true;
+        pending = event;
+        const s0 = ds.scale;
+        const o0 = [ds.offset?.[0] || 0, ds.offset?.[1] || 0];
+
+        setTimeout(() => {
+            probing = false;
+            const ev = pending;
+            pending = null;
+            const moved =
+                Math.abs(ds.scale - s0) > 1e-6 ||
+                Math.abs((ds.offset?.[0] || 0) - o0[0]) > 0.01 ||
+                Math.abs((ds.offset?.[1] || 0) - o0[1]) > 0.01;
+            mode = moved ? "framework" : "ours";
+            if (mode === "ours" && ev) forward(ev);
+        }, 50);
+    }, { passive: false });
+}
+
 /** 把后端回传的图片引用转成可显示的 URL（与官方扩展同一套参数） */
 function imageUrl(item) {
     const params = new URLSearchParams(item);
@@ -243,6 +306,7 @@ app.registerExtension({
             view.append(afterImg, beforeImg, handle, empty);
 
             wrap.append(batch, view);
+            enableWheelZoomPassthrough(wrap);
 
             this._wrapEl = wrap;
             this._viewEl = view;
