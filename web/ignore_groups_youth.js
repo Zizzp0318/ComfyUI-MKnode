@@ -72,8 +72,8 @@ function buildYouthUI(node) {
     let sortOrder = "position";    // position | alphabet
     let colorFilter = "none";
     let includeSubgraphs = true;
-    // 开关颜色：原生 toggle 只会跟随全局主题（暗色下几乎是黑的），
-    // 这里给每个开关盖一层自绘，让「开」用得上自定义颜色。
+    // 开关颜色：只作用于 Nodes 2.0（Vue 界面）的开关。
+    // 旧界面用的是 ComfyUI 原生 toggle，颜色由主题决定，改这里不会变。
     let swColor = "#a89961";
     let selfChanging = false;
     let dirty = true;
@@ -123,6 +123,7 @@ function buildYouthUI(node) {
         _widgetSig = "";
         dirty = true;
         refresh(true);
+        fitNodeHeight();
     }
 
     // ── 宿主图：节点可能在根图，也可能被拖进子图 ──
@@ -182,64 +183,6 @@ function buildYouthUI(node) {
         }).join("\x00");
     }
 
-    function hexToRgba(hex, alpha) {
-        if (!hex || hex.length < 7) return `rgba(120,120,120,${alpha})`;
-        const r = parseInt(hex.slice(1, 3), 16);
-        const g = parseInt(hex.slice(3, 5), 16);
-        const b = parseInt(hex.slice(5, 7), 16);
-        return `rgba(${r},${g},${b},${alpha})`;
-    }
-
-    // 给原生 toggle 换一层皮：行高、点击、序列化都还是原生的，只改「画」。
-    // 原生未开启时是深灰圆点，暗色皮肤下几乎看不出状态；这里改成
-    // 开 = 自定义颜色（半透明底 + 实心圆点），关 = 中性灰。
-    function paintToggle(w) {
-        w.drawWidget = function (ctx, options) {
-            const { width, showText = true } = options || {};
-            const height = this.height;
-            const y = this.y;
-            const margin = (this.constructor && this.constructor.margin) || 10;
-            const on = !!this.value;
-            const x = margin;
-            const bw = width - margin * 2;
-            const radius = height * 0.5;
-            const knobX = x + bw - height * 0.55;
-            const centerY = y + height * 0.5;
-
-            ctx.save();
-
-            ctx.beginPath();
-            ctx.roundRect(x, y, bw, height, radius);
-            ctx.fillStyle = on ? hexToRgba(swColor, 0.32) : "rgba(0,0,0,0.28)";
-            ctx.fill();
-            ctx.strokeStyle = on ? swColor : "rgba(255,255,255,0.20)";
-            ctx.lineWidth = 1;
-            ctx.stroke();
-
-            if (showText) {
-                ctx.textBaseline = "middle";
-                ctx.textAlign = "left";
-                ctx.fillStyle = on ? "#ffffff" : "rgba(255,255,255,0.70)";
-                ctx.fillText(this.name, x + height * 0.55, centerY);
-
-                ctx.textAlign = "right";
-                ctx.fillStyle = on ? swColor : "rgba(255,255,255,0.55)";
-                ctx.fillText(
-                    on ? (this.options?.on || "开") : (this.options?.off || "关"),
-                    knobX - height * 0.5,
-                    centerY
-                );
-            }
-
-            ctx.beginPath();
-            ctx.arc(knobX, centerY, height * 0.3, 0, Math.PI * 2);
-            ctx.fillStyle = on ? swColor : "#6b6b6b";
-            ctx.fill();
-
-            ctx.restore();
-        };
-    }
-
     // 颜色深浅决定文字用黑还是白（浅色底上白字看不清）
     function isLightColor(hex) {
         if (!hex || hex.length < 7) return false;
@@ -276,7 +219,6 @@ function buildYouthUI(node) {
 
     // 换色后立刻重画 / 重刷样式（canvas 与 Vue 两种渲染各管一条）
     function repaintWidgets() {
-        _widgets.forEach(paintToggle);
         syncColorStyle(true);
         try { node.setDirtyCanvas?.(true, true); } catch (_) {}
         try { app.graph?.setDirtyCanvas?.(true, true); } catch (_) {}
@@ -305,6 +247,45 @@ function buildYouthUI(node) {
         _widgets = [];
     }
 
+    // 旧界面里 widget 增删不会改变节点高度，多出来的空白全堆在底部（顶部又只留 2px）。
+    // 重建 widget 后按内容高度收一次，并先把顶部内边距调成和底部接近。
+    const TOP_PAD = 10;
+
+    function isVueRenderer() {
+        // 先看 DOM：2.0 里每个节点会有一个 .lg-node[data-node-id] 的宿主元素，
+        // 旧界面完全画在 canvas 上、没有这个元素（比读设置更直接，也不受设置键改名影响）。
+        try {
+            if (node && node.id != null &&
+                document.querySelector(`.lg-node[data-node-id="${node.id}"]`)) {
+                return true;
+            }
+        } catch (_) { /* 选择器异常就退回读设置 */ }
+        try {
+            const v = app?.ui?.settings?.getSettingValue?.("Comfy.VueNodes.Enabled");
+            return v === true || v === "true";
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function fitNodeHeight() {
+        // 2.0 的节点高度由 Vue 侧接管（自己会贴合），别去改它
+        if (isVueRenderer()) return;
+        if (!node || node.collapsed) return;
+        try {
+            const ws = node.widgets || [];
+            if (!ws.length) return;
+            // 按框架的排布规则算内容底部：起始内边距 + 每个 widget 的（高度 + 行距）
+            // 不用 node.computeSize()：它在底部额外加了 8+6，和顶部对不齐
+            const startY = node.widgets_start_y == null ? 2 : node.widgets_start_y;
+            let y = startY;
+            for (const w of ws) y += w.height + 4;
+            const contentBottom = y - 4;
+            const target = Math.max(60, Math.round(contentBottom + startY));
+            if (Math.abs(node.size[1] - target) > 1) node.setSize([node.size[0], target]);
+        } catch (_) { /* 老前端算不出来就保持原样 */ }
+    }
+
     function rebuildGroupWidgets(list) {
         removeGroupWidgets();
         list.forEach(entry => {
@@ -314,9 +295,9 @@ function buildYouthUI(node) {
             if (!w) return;
             w.serialize = false;      // 状态走 properties，不写 widgets_values
             w._mkIgyKey = entry.key;
-            paintToggle(w);           // 自定义配色
             _widgets.push(w);
         });
+        fitNodeHeight();
     }
 
     // 分组列表变了就重建 widget，否则只同步开关值（不打断用户点击手感）
@@ -759,8 +740,10 @@ function buildYouthUI(node) {
         sSelect.addEventListener("change", applyAll);
 
         // 开关颜色（原生 toggle 默认只有主题色，暗色下几乎是黑的）
-        const colorLabel = mkLabel("开关颜色");
-        colorLabel.title = "「开」状态下开关的颜色，暗色皮肤下更容易辨认。";
+        const colorLabel = mkLabel("开关颜色（仅 Nodes 2.0）");
+        colorLabel.title =
+            "「开」状态下开关的颜色，只影响 Nodes 2.0（Vue 界面）；" +
+            "旧界面用的是 ComfyUI 原生开关，颜色跟随主题。";
         pop.appendChild(colorLabel);
 
         const colorRow = document.createElement("div");
@@ -786,6 +769,13 @@ function buildYouthUI(node) {
         colorRow.appendChild(cInput);
         colorRow.appendChild(cHex);
         pop.appendChild(colorRow);
+
+        const colorHint = document.createElement("div");
+        colorHint.textContent = "旧界面使用 ComfyUI 原生开关，此项不生效。";
+        Object.assign(colorHint.style, {
+            fontSize: "11px", color: "#999", marginTop: "-10px", marginBottom: "14px",
+        });
+        pop.appendChild(colorHint);
 
         function applyColor() {
             swColor = cInput.value;
@@ -1008,10 +998,15 @@ function buildYouthUI(node) {
     }
 
 
+    // 顶部内边距（原生默认只有 2px，跟底部的 14px 差太多，看着上挤下空）
+    // 只对 canvas 渲染有意义；2.0 的排版在 Vue 侧，不去动它
+    if (!isVueRenderer() && node.widgets_start_y == null) node.widgets_start_y = TOP_PAD;
+
     // 首屏
     ensureSettingsButton();
     syncColorStyle(true);
     refresh(false);
     lastStateSig = computeStateSig(visible());
+    fitNodeHeight();      // 载入时也收一次：工作流里存的旧高度往往比内容高
     dirty = false;
 }
